@@ -13,9 +13,10 @@ type CapturedCall = {
 };
 
 type RouteOverrides = {
-  portfolio?: (page: number) => Response;
-  transactions?: (page: number, body: Record<string, unknown>) => Response;
-  wacc?: () => Response;
+  auth?: () => Response | Promise<Response>;
+  portfolio?: (page: number) => Response | Promise<Response>;
+  transactions?: (page: number, body: Record<string, unknown>) => Response | Promise<Response>;
+  wacc?: () => Response | Promise<Response>;
 };
 
 function basePortfolio(): Record<string, unknown> {
@@ -84,7 +85,9 @@ function makeFetch(overrides: RouteOverrides = {}) {
     const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
     calls.push({ path: url.pathname, authorization: headers.get("authorization"), body });
     if (url.pathname.endsWith("/auth/")) {
-      return new Response("{}", { status: 200, headers: { authorization: TOKEN } });
+      return overrides.auth
+        ? overrides.auth()
+        : new Response("{}", { status: 200, headers: { authorization: TOKEN } });
     }
     if (url.pathname.endsWith("/ownDetail/")) {
       return Response.json({ demat: BOID, clientCode: "CLIENT-1", name: "Asha Shrestha" });
@@ -110,7 +113,10 @@ function makeFetch(overrides: RouteOverrides = {}) {
 function makeClient(fetchFn: typeof fetch): MeroShareClient {
   return new MeroShareClient(
     { clientId: 1, username: "meridian-test", password: PASSWORD },
-    fetchFn
+    fetchFn,
+    {
+      retryDelayMs: 0
+    }
   );
 }
 
@@ -419,6 +425,108 @@ describe("MeroShareClient", () => {
 
     expect(snapshot.costBasisAvailable).toBe(false);
     expect(snapshot.warnings[0]).toContain("Cost basis unavailable");
+  });
+
+  it("retries once after a portfolio transport failure and then succeeds", async () => {
+    let portfolioAttempts = 0;
+    const { fetchFn, calls } = makeFetch({
+      portfolio: () => {
+        portfolioAttempts += 1;
+        if (portfolioAttempts === 1) throw new TypeError("fetch failed");
+        return Response.json(basePortfolio());
+      }
+    });
+    const snapshot = await makeClient(fetchFn).portfolioSnapshot();
+
+    expect(portfolioAttempts).toBe(2);
+    expect(calls.filter((call) => call.path.endsWith("/myPortfolio/"))).toHaveLength(2);
+    expect(snapshot.accounts[0]!.holdings[0]).toMatchObject({ ticker: "NABIL" });
+    expect(snapshot.costBasisAvailable).toBe(true);
+  });
+
+  it("names the error, duration and attempt when the portfolio times out twice", async () => {
+    const { fetchFn, calls } = makeFetch({
+      portfolio: () => {
+        throw Object.assign(new Error("The operation was aborted due to timeout"), {
+          name: "TimeoutError"
+        });
+      }
+    });
+
+    await expect(makeClient(fetchFn).portfolioSnapshot()).rejects.toThrow(
+      /MeroShare could not be reached\. Try again shortly\. \(stage: portfolio, TimeoutError after \d+ms, attempt 2\)/
+    );
+    // Exactly one retry: two portfolio calls, and the snapshot aborts
+    // before transactions/WACC are attempted.
+    expect(calls.filter((call) => call.path.endsWith("/myPortfolio/"))).toHaveLength(2);
+    expect(calls.some((call) => call.path.endsWith("/myTransaction/"))).toBe(false);
+    expect(calls.some((call) => call.path.endsWith("/waccReport/"))).toBe(false);
+  });
+
+  it("does not retry an auth rejection", async () => {
+    const { fetchFn, calls } = makeFetch({
+      auth: () => new Response("unauthorized", { status: 401 })
+    });
+
+    await expect(makeClient(fetchFn).portfolioSnapshot()).rejects.toThrow(
+      "MeroShare rejected the supplied credentials. (stage: auth)"
+    );
+    expect(calls.filter((call) => call.path.endsWith("/auth/"))).toHaveLength(1);
+  });
+
+  it("runs portfolio, transactions and WACC sequentially, not in parallel", async () => {
+    let releasePortfolio!: () => void;
+    const portfolioGate = new Promise<void>((resolve) => {
+      releasePortfolio = resolve;
+    });
+    const { fetchFn, calls } = makeFetch({
+      portfolio: async () => {
+        await portfolioGate;
+        return Response.json(basePortfolio());
+      }
+    });
+
+    const snapshotPromise = makeClient(fetchFn).portfolioSnapshot();
+    // Let auth/ownDetail complete and the portfolio call start.
+    await vi.waitFor(() => {
+      expect(calls.some((call) => call.path.endsWith("/myPortfolio/"))).toBe(true);
+    });
+    // While portfolio is still in flight, neither later stage has started.
+    expect(calls.some((call) => call.path.endsWith("/myTransaction/"))).toBe(false);
+    expect(calls.some((call) => call.path.endsWith("/waccReport/"))).toBe(false);
+
+    releasePortfolio();
+    const snapshot = await snapshotPromise;
+    expect(snapshot.accounts[0]!.holdings).toHaveLength(1);
+    const stageOrder = calls
+      .map((call) => call.path)
+      .filter(
+        (path) =>
+          path.endsWith("/myPortfolio/") ||
+          path.endsWith("/myTransaction/") ||
+          path.endsWith("/waccReport/")
+      );
+    expect(stageOrder).toEqual([
+      "/api/meroShareView/myPortfolio/",
+      "/api/meroShareView/myTransaction/",
+      "/api/myPurchase/waccReport/"
+    ]);
+  });
+
+  it("retries a WACC transport failure once before degrading to no cost basis", async () => {
+    let waccAttempts = 0;
+    const { fetchFn } = makeFetch({
+      wacc: () => {
+        waccAttempts += 1;
+        throw new TypeError("fetch failed");
+      }
+    });
+    const snapshot = await makeClient(fetchFn).portfolioSnapshot();
+
+    expect(waccAttempts).toBe(2);
+    expect(snapshot.costBasisAvailable).toBe(false);
+    expect(snapshot.warnings[0]).toContain("Cost basis unavailable");
+    expect(snapshot.accounts[0]!.holdings[0]!.costBasis).toBeNull();
   });
 
   it("aborts when a WACC 200 response is an error payload without the report array", async () => {

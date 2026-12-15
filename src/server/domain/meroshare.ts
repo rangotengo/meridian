@@ -37,6 +37,16 @@ const MAX_HOLDINGS = 1_000;
 const MAX_TRANSACTIONS = 10_000;
 const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 
+/**
+ * Per-attempt upstream timeouts. Portfolio and transaction history are
+ * paginated and trigger CDSC's heaviest computation, so they get a longer
+ * budget than the lightweight auth/detail/WACC calls.
+ */
+const DEFAULT_TIMEOUT_MS = 20_000;
+const HEAVY_TIMEOUT_MS = 45_000;
+/** Pause before the single transport-failure retry in `request()`. */
+const TRANSPORT_RETRY_DELAY_MS = 1_000;
+
 type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
 /** Upstream CDSC call stages, used for diagnostics and error tagging. */
@@ -90,10 +100,15 @@ export class MeroShareClient {
   private authorization: string | null = null;
   private correlationId: string | null = null;
 
+  private readonly retryDelayMs: number;
+
   constructor(
     private readonly credentials: MeroShareCredentials,
-    private readonly fetchFn: FetchLike = fetch
-  ) {}
+    private readonly fetchFn: FetchLike = fetch,
+    options: { retryDelayMs?: number } = {}
+  ) {
+    this.retryDelayMs = options.retryDelayMs ?? TRANSPORT_RETRY_DELAY_MS;
+  }
 
   /** Start a diagnostics correlation group for one capitals()/snapshot call. */
   private beginOperation(): void {
@@ -148,22 +163,25 @@ export class MeroShareClient {
     const clientCode = text(detail.clientCode, 80);
     if (!clientCode) throw errors.validation("MeroShare did not return a client code.");
 
-    const [portfolio, rawTransactions, waccOutcome] = await Promise.all([
-      this.portfolio(boid, clientCode),
-      this.transactionHistory(boid, clientCode),
-      this.waccReport(boid).then(
-        (value) => ({ available: true as const, value }),
-        (err: unknown) => {
-          // Only a transport failure or transient availability status
-          // (429/5xx) of the WACC call itself degrades to a partial
-          // snapshot (holdings without cost basis). Authentication
-          // failures, malformed-request statuses, unreadable 200
-          // responses, and shape errors still abort the snapshot.
-          if (isWaccUpstreamFailure(err)) return { available: false as const, value: null };
-          throw err;
-        }
-      )
-    ]);
+    // Sequential, not parallel: CDSC's backend is fragile under concurrent
+    // authenticated calls from one session (connection resets surface as
+    // transport failures), and these three POSTs are the heaviest it
+    // serves. One at a time removes that variable; total latency stays
+    // bounded by the per-attempt timeouts in request().
+    const portfolio = await this.portfolio(boid, clientCode);
+    const rawTransactions = await this.transactionHistory(boid, clientCode);
+    const waccOutcome = await this.waccReport(boid).then(
+      (value) => ({ available: true as const, value }),
+      (err: unknown) => {
+        // Only a transport failure or transient availability status
+        // (429/5xx) of the WACC call itself degrades to a partial
+        // snapshot (holdings without cost basis). Authentication
+        // failures, malformed-request statuses, unreadable 200
+        // responses, and shape errors still abort the snapshot.
+        if (isWaccUpstreamFailure(err)) return { available: false as const, value: null };
+        throw err;
+      }
+    );
 
     const warnings: string[] = [];
     if (!waccOutcome.available) {
@@ -313,7 +331,8 @@ export class MeroShareClient {
             sortAsc: true,
             sortBy: "script"
           },
-          maxBytes: MAX_RESPONSE_BYTES
+          maxBytes: MAX_RESPONSE_BYTES,
+          timeoutMs: HEAVY_TIMEOUT_MS
         });
         if (!isRecord(payload))
           throw errors.validation("MeroShare did not return portfolio data. (stage: portfolio)", {
@@ -353,7 +372,8 @@ export class MeroShareClient {
             sortAsc: false,
             sortBy: "historyDate"
           },
-          maxBytes: MAX_RESPONSE_BYTES
+          maxBytes: MAX_RESPONSE_BYTES,
+          timeoutMs: HEAVY_TIMEOUT_MS
         });
         if (!isRecord(payload))
           throw errors.validation(
@@ -406,6 +426,7 @@ export class MeroShareClient {
       body?: unknown;
       authenticated?: boolean;
       maxBytes: number;
+      timeoutMs?: number;
     }
   ): Promise<unknown> {
     const response = await this.request(path, options);
@@ -429,6 +450,7 @@ export class MeroShareClient {
       authenticated?: boolean;
       maxBytes: number;
       authenticationRequest?: boolean;
+      timeoutMs?: number;
     }
   ): Promise<Response> {
     const stage = options.stage;
@@ -466,34 +488,67 @@ export class MeroShareClient {
     if (options.body !== undefined) headers.set("Content-Type", "application/json");
     if (options.authenticated !== false && this.authorization)
       headers.set("Authorization", this.authorization);
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    // One retry on transport failure only (timeout / connection reset —
+    // fetch throws before any HTTP response exists). Every CDSC call here
+    // is a read, so replaying it is safe. HTTP statuses are never
+    // retried: auth rejections and 4xx/5xx answers are definitive.
     let response: Response;
-    try {
-      response = await this.fetchFn(new URL(path, BASE_URL), {
-        method,
-        headers,
-        body: options.body === undefined ? undefined : JSON.stringify(options.body),
-        cache: "no-store",
-        redirect: "error",
-        signal: AbortSignal.timeout(20_000)
-      });
-    } catch (err) {
-      log.warn(
-        {
-          ...diagnostics,
-          status: null,
-          durationMs: Date.now() - startedAt,
-          errorName: err instanceof Error ? err.name : "unknown"
-        },
-        "meroshare.upstream.failed"
-      );
-      throw upstreamError("MeroShare could not be reached. Try again shortly.", null);
+    let attempt = 0;
+    for (;;) {
+      attempt += 1;
+      const attemptStartedAt = Date.now();
+      try {
+        response = await this.fetchFn(new URL(path, BASE_URL), {
+          method,
+          headers,
+          body: options.body === undefined ? undefined : JSON.stringify(options.body),
+          cache: "no-store",
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        break;
+      } catch (err) {
+        const errorName = err instanceof Error ? err.name : "unknown";
+        const attemptDurationMs = Date.now() - attemptStartedAt;
+        log.warn(
+          {
+            ...diagnostics,
+            status: null,
+            durationMs: attemptDurationMs,
+            errorName,
+            attempt
+          },
+          "meroshare.upstream.failed"
+        );
+        if (attempt >= 2) {
+          // Diagnostics ride in the message itself (same safe field set
+          // as the log line) so a failure screenshot self-diagnoses
+          // without production log access.
+          throw errors.validation(
+            `MeroShare could not be reached. Try again shortly. (stage: ${stage}, ${errorName} after ${attemptDurationMs}ms, attempt ${attempt})`,
+            {
+              stage,
+              upstreamFailure: true,
+              upstreamStatus: null,
+              errorName,
+              durationMs: attemptDurationMs,
+              attempts: attempt
+            }
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, this.retryDelayMs));
+      }
     }
     const durationMs = Date.now() - startedAt;
     if (response.ok) {
-      log.info({ ...diagnostics, status: response.status, durationMs }, "meroshare.upstream.ok");
+      log.info(
+        { ...diagnostics, status: response.status, durationMs, attempt },
+        "meroshare.upstream.ok"
+      );
     } else {
       log.warn(
-        { ...diagnostics, status: response.status, durationMs },
+        { ...diagnostics, status: response.status, durationMs, attempt },
         "meroshare.upstream.failed"
       );
     }
