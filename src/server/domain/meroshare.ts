@@ -1157,23 +1157,40 @@ async function applySnapshot(
         })
         .where(eq(meroShareAccounts.id, existing.id));
     } else {
-      const [account] = await exec
-        .insert(accounts)
-        .values({
-          familyId: actor.familyId,
-          ownerId: actor.userId,
-          type: "other_asset",
-          subtype: "investment",
-          name: snapshotAccount.name,
-          institution: "MeroShare",
-          currency: "NPR",
-          openingBalanceMinor: 0,
-          openedOn: today,
-          includedInReports: true,
-          externalSource: "meroshare",
-          externalId: `boid:${snapshotAccount.boid}`
-        })
-        .returning({ id: accounts.id });
+      // A previous connect attempt may have created the investment account
+      // without a meroShareAccounts row (e.g. it failed afterwards). The
+      // dedupe index on (familyId, externalSource, externalId) would reject
+      // a second insert, so reuse that account instead of failing Connect.
+      const [orphanAccount] = await exec
+        .select({ id: accounts.id })
+        .from(accounts)
+        .where(
+          and(
+            eq(accounts.familyId, actor.familyId),
+            eq(accounts.externalSource, "meroshare"),
+            eq(accounts.externalId, `boid:${snapshotAccount.boid}`)
+          )
+        )
+        .limit(1);
+      const [account] = orphanAccount
+        ? [orphanAccount]
+        : await exec
+            .insert(accounts)
+            .values({
+              familyId: actor.familyId,
+              ownerId: actor.userId,
+              type: "other_asset",
+              subtype: "investment",
+              name: snapshotAccount.name,
+              institution: "MeroShare",
+              currency: "NPR",
+              openingBalanceMinor: 0,
+              openedOn: today,
+              includedInReports: true,
+              externalSource: "meroshare",
+              externalId: `boid:${snapshotAccount.boid}`
+            })
+            .returning({ id: accounts.id });
       if (!account) throw errors.conflict("Could not create the MeroShare investment account.");
       accountId = account.id;
       const [meroAccount] = await exec
